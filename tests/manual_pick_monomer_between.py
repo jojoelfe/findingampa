@@ -2,7 +2,7 @@
 """
 Deprecated entrypoint — use the finding_ampa CLI instead:
 
-  finding_ampa napari-manual-select-aunps --mrc ... --star ... [--between-membranes]
+  finding_ampa select-aunp-thresholds --mrc ... --star ... [--between-membranes]
 
 Implementation lives in:
   src/findingampa/napari_manual_select_aunps.py

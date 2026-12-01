@@ -50,6 +50,7 @@ def main(
 def update_project(
     ctx: FAContext,
 ):
+    """Write the in-memory project state back to finding_ampa_project.star."""
     ctx.obj.project.data = pd.DataFrame([x.model_dump() for x in ctx.obj.tomograms])
     starfile.write(ctx.obj.project.model_dump(),Path.cwd() / "finding_ampa_project.star")
 
@@ -76,6 +77,7 @@ def new_project(
 
 @app.command()
 def create_tomograms():
+    """Reconstruct BIN4 BP/3DCTF tomograms (flat, EVN, ODD) and optionally denoise."""
     from findingampa.utils.reconstruct import run_tilt
     from findingampa.utils.imod import get_exclude_list, get_align_angle_offset, get_tomopitch_angle_offset, get_full_image
     from findingampa.utils.cryocare import apply_cryocare
@@ -168,6 +170,7 @@ def ddw(
     model: DDWModels,
     file: Optional[Path] = typer.Option(None, "--file", help="Checkpoint path when model is 'file'"),
 ):
+    """Run DeepDeWedge on EVN/ODD BIN4 tomograms and write *_ddw.mrc."""
     import mrcfile
     try:
         tomo_name = list(Path.cwd().glob("*.rawtlt"))[0].stem
@@ -196,6 +199,7 @@ def ddw(
 def ddw_aretomo(
     folder: Optional[Path] = None
 ):
+    """Run DeepDeWedge on AreTomo EVN/ODD volumes and write *_Vol_ddw.mrc."""
     import mrcfile
     try:
         if folder is None:
@@ -272,6 +276,7 @@ def blender_annotate_membranes(
 
 @app.command()
 def annotate_membranes():
+    """Segment membranes with MemBrain on DDW (or denoised) BIN4 and smooth the mask."""
     from findingampa.utils.assets import FA_ASSETS
     import mrcfile
     try:
@@ -324,6 +329,7 @@ def annotate_membranes():
 
 @app.command()
 def smooth_membranes(segmentation_file = None):
+    """Smooth a MemBrain membrane segmentation with IMOD clip."""
     if segmentation_file is None:
         try:
             tomo_name = list(Path.cwd().glob("*.rawtlt"))[0].stem
@@ -339,6 +345,7 @@ def smooth_membranes(segmentation_file = None):
 
 @app.command()
 def annotate_ampa_positions():
+    """Open Blender to annotate AMPA positions on the flat BP tomogram."""
     try:
         tomo_name = list(Path.cwd().glob("*.rawtlt"))[0].stem
     except IndexError:
@@ -378,6 +385,7 @@ def annotate_ampa_positions():
 
 @app.command()
 def annotate_aunps():
+    """Open Blender to pick AuNPs and write IMOD models from the picks."""
     try:
         tomo_name = list(Path.cwd().glob("*.rawtlt"))[0].stem
     except IndexError:
@@ -423,6 +431,7 @@ def annotate_aunps():
 def add_to_relion_star(
     relion_star_path: Path,
 ):
+    """Append this tomogram's Relion import metadata to a tomogram star file."""
     if not relion_star_path.exists():
         relion_star = pd.DataFrame(columns=["rlnTomoName", "rlnTomoTiltSeriesName", "rlnTomoImportCtfPlotterFile", "rlnTomoImportImodDir", "rlnTomoImportFractionalDose", "rlnTomoImportOrderList", "rlnSphericalAberration", "rlnTomoImportCulledFile"])
     else:
@@ -463,6 +472,7 @@ def add_ampa_positions_to_relion_star(
     positions_set: str,
     relion_star_path: Path
 ):
+    """Append this tomogram's AMPA particle star path to a Relion particle-import star."""
     if not relion_star_path.exists():
         relion_star = pd.DataFrame(columns=["rlnTomoName", "rlnTomoImportParticleFile"])
     else:
@@ -492,6 +502,7 @@ def create_bin_3dctf_tomogram(
     flatten: bool = False,
     tilt_parent: bool = False
 ):
+    """Reconstruct a binned 3DCTF tomogram (optional bead erase / AuNP erase / flatten)."""
     from findingampa.utils.imod import check_ccderaser, get_tomopitch_angle_offset
     from subprocess import Popen, PIPE
     import mrcfile
@@ -590,6 +601,7 @@ def write_dynamo_table(
     ampa_pose_file: str,
     tomo_id: int = 1
 ):
+    """Convert a Relion AMPA pose star to a Dynamo .tbl (legacy Euler mapping)."""
     import dynamotable
     import starfile
     try:
@@ -627,6 +639,7 @@ def write_dynamo_table_v2(
     ampa_pose_file: str,
     tomo_id: int = 1
 ):
+    """Convert a Relion AMPA pose star to a Dynamo .tbl using rotation-matrix Euler conversion."""
     import dynamotable
     import starfile
     from scipy.spatial.transform.rotation import Rotation as R
@@ -668,6 +681,7 @@ def dynamo_table_to_relion4_star(
     tomo_doc: Path,
     particle_star_file: Path
 ):
+    """Convert a Dynamo table (+ tomo doc) to a Relion-4 particle star."""
     import dynamotable
     import starfile
     import pandas
@@ -717,6 +731,7 @@ def match_aunps(
     tomotype_refine: Tomotype = Tomotype.CTF3D,
     high_pass: Optional[float] = None,
 ):
+    """Template-match AuNPs in a BIN4 tomogram and write aunps/aunp_tm_*.star."""
     import torch
     import mrcfile
     from findingampa.utils.tm3d import calc_3dtm, fit_gaussian_3d_list
@@ -774,6 +789,7 @@ def match_aunps(
 
 @app.command()
 def check_pixelsizes():
+    """Verify expected voxel sizes on stacks and aligned MRC files."""
     import mrcfile
     try:
         tomo_name = list(Path.cwd().glob("*.rawtlt"))[0].stem
@@ -808,6 +824,7 @@ def check_pixelsizes():
 def correct_pixelsizes(
     force: bool = False
 ):
+    """Fix incorrect voxel sizes and regenerate aligned / dose-filtered stacks if needed."""
     import mrcfile
     from subprocess import Popen, PIPE
     from findingampa.utils.imod import check_ccderaser
@@ -895,6 +912,7 @@ def render_active_zonograms(
         help="Max pre/post membrane vertex distance for active-zone pairing (default: 28).",
     ),
 ):
+    """Generate and render active-zonogram cutouts (DDW + NOddw) from annotated membranes."""
     import bpy
     import mrcfile
     import numpy as np
@@ -955,6 +973,7 @@ def render_active_zonograms(
 
 @app.command()
 def create_manual_active_zone():
+    """Open Blender to define a manual active zone in the MemsAnn blend file."""
     import os
     from findingampa.utils.assets import FA_ASSETS
     try:
@@ -987,6 +1006,7 @@ def select_aunp_picks(
     skip_segment_activezone: bool = False,
     threshold: float = 3.8
 ):
+    """Threshold template-matched AuNPs per active zone and write selected pick stars/models."""
     import torch
     import mrcfile
     import numpy as np
@@ -1074,8 +1094,8 @@ def select_aunp_picks(
     starfile.write(data_structure, filename)
     print(f"Saved picks to {filename}")
 
-@app.command("napari-manual-select-aunps")
-def napari_manual_select_aunps(
+@app.command("select-aunp-thresholds")
+def select_aunp_thresholds(
     mrc: Optional[Path] = typer.Option(
         None,
         "--mrc",
@@ -1156,6 +1176,7 @@ def napari_manual_select_aunps(
 def update_manual_aunp_picks(
     skip_segment_activezone: bool = False
 ):
+    """Refine manual AuNP picks and overlay them on active-zonogram diagnostics."""
     import torch
     import mrcfile
     import numpy as np
@@ -1197,6 +1218,7 @@ def update_manual_aunp_picks(
 
 @app.command()
 def manual_aunp_selection():
+    """Launch the Streamlit UI for reviewing/selecting AuNP picks."""
     from streamlit.web import cli
 
     cli.main(["run", str(Path(__file__).parent / "manual_aunp_selection.py")])
@@ -1207,6 +1229,7 @@ def create_relion_starfile(
     aunp_distance_cutoffs_A: tuple[float, float] = (60, 100),
     membrane_distance_cutoffs_A: tuple[float, float] = (170, 230),
 ):
+    """Estimate AMPA poses from AuNP picks + postsynaptic membrane and write a Relion star."""
     import starfile
     import pymeshlab
     import numpy as np
@@ -1246,6 +1269,7 @@ def create_relion_starfile(
 def manual_monomer_dimer(
     name: str 
 ):
+    """Napari picker for monomers (m+click) and dimers (d+click) on BIN4/DDW volumes."""
     import os
     from findingampa.utils.assets import FA_ASSETS
     try:
