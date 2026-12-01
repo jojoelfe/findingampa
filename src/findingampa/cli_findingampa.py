@@ -1074,6 +1074,84 @@ def select_aunp_picks(
     starfile.write(data_structure, filename)
     print(f"Saved picks to {filename}")
 
+@app.command("napari-manual-select-aunps")
+def napari_manual_select_aunps(
+    mrc: Optional[Path] = typer.Option(
+        None,
+        "--mrc",
+        help="BIN4 volume (default: *_full_rec_BP_3DCTF_BIN4.mrc in cwd).",
+    ),
+    star: Optional[Path] = typer.Option(
+        None,
+        "--star",
+        help="Input STAR (default: aunps/aunp_tm_BP_active_zone_0.star).",
+    ),
+    ddw: Optional[Path] = typer.Option(
+        None,
+        "--ddw",
+        help="DDW volume (default: *_full_rec_BP_3DCTF_BIN4_ddw.mrc in cwd).",
+    ),
+    snap_mode: str = typer.Option(
+        "min",
+        "--snap-mode",
+        help="Pick along ray by 'min' or 'max' intensity.",
+        case_sensitive=False,
+    ),
+    save_coords: str = typer.Option(
+        "voxel",
+        "--save-coords",
+        help="'voxel' to save voxel indices, 'world' to save world coords.",
+        case_sensitive=False,
+    ),
+    between_membranes: bool = typer.Option(
+        False,
+        "--between-membranes",
+        help="Mask volume to the region between pre/post synaptic membranes.",
+    ),
+    pre_glb: Optional[Path] = typer.Option(
+        None,
+        "--pre-glb",
+        help="Presynaptic membranes GLB (default: aunps/presynapticmembranes.glb).",
+    ),
+    post_glb: Optional[Path] = typer.Option(
+        None,
+        "--post-glb",
+        help="Postsynaptic membranes GLB (default: aunps/postsynapticmembranes.glb).",
+    ),
+    membrane_distance: float = typer.Option(
+        28.0,
+        "--membrane-distance",
+        help="Max pre/post vertex distance for cleft pairing (same units as render-active-zonograms).",
+    ),
+    refresh_mask: bool = typer.Option(
+        False,
+        "--refresh-mask",
+        help="Recompute and overwrite cached cleft-masked volumes.",
+    ),
+    cache_dir: Path = typer.Option(
+        Path("cleft_masks"),
+        "--cache-dir",
+        help="Directory for cached cleft-masked .mrc files.",
+    ),
+):
+    """Napari tool to manually pick AuNPs / monomers (optional cleft masking)."""
+    from findingampa.napari_manual_select_aunps import napari_manual_select_aunps as _run
+
+    _run(
+        mrc=mrc,
+        star=star,
+        ddw=ddw,
+        snap_mode=snap_mode,
+        save_coords=save_coords,
+        between_membranes=between_membranes,
+        pre_glb=pre_glb,
+        post_glb=post_glb,
+        membrane_distance=membrane_distance,
+        refresh_mask=refresh_mask,
+        cache_dir=cache_dir,
+    )
+
+
 @app.command("update-manual-aunp-picks")
 def update_manual_aunp_picks(
     skip_segment_activezone: bool = False
