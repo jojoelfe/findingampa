@@ -1,0 +1,446 @@
+#!/usr/bin/env python3
+"""
+Manual monomer picking tool for napari (cleft-aware variant).
+
+Same as tests/manual_pick_monomer.py, plus optional --between-membranes:
+when set, the displayed volume is masked to the region between the
+presynaptic and postsynaptic membrane meshes (synaptic cleft).
+
+STAR coordinates are true X Y Z.
+Napari/MRC data coordinates are Z Y X.
+
+Controls:
+  hold m + drag = add monomer
+  press s = save
+
+When saving:
+  input.star -> input_manual.star
+"""
+
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+import pandas as pd
+import typer
+import starfile
+import napari
+
+app = typer.Typer(add_completion=False)
+
+
+def _empty_points():
+    return np.empty((0, 3), dtype=float)
+
+
+def _get_manual_star_path(star_path: Path):
+    return star_path.with_name(f"{star_path.stem}_manual.star")
+
+
+def _load_existing_points(star_path: Path):
+    if not star_path.exists():
+        return _empty_points()
+
+    table = starfile.read(star_path)
+
+    if isinstance(table, dict):
+        table = next(iter(table.values()))
+
+    required = {"faCoordinateX", "faCoordinateY", "faCoordinateZ"}
+    if not required.issubset(table.columns):
+        raise ValueError(
+            f"{star_path} missing required columns: "
+            "faCoordinateX, faCoordinateY, faCoordinateZ"
+        )
+
+    pts_xyz = table[
+        ["faCoordinateX", "faCoordinateY", "faCoordinateZ"]
+    ].to_numpy(dtype=float)
+
+    return pts_xyz if pts_xyz.size > 0 else _empty_points()
+
+
+def _save_points(out_star_path: Path, layer, save_coords: str, ref_layer):
+    rows = []
+
+    def _to_data_zyx(world_zyx):
+        return ref_layer.world_to_data(world_zyx)
+
+    pts_world = layer.data if len(layer.data) else _empty_points()
+
+    for p_world in pts_world:
+        if save_coords == "world":
+            zyx = p_world
+        else:
+            zyx = _to_data_zyx(p_world)
+
+        x = float(zyx[2])
+        y = float(zyx[1])
+        z = float(zyx[0])
+
+        rows.append(
+            dict(
+                faCoordinateX=x,
+                faCoordinateY=y,
+                faCoordinateZ=z,
+                active_zone=0,
+                postsynapse=False,
+            )
+        )
+
+    if not rows:
+        typer.echo("No points to save.")
+        return
+
+    df = pd.DataFrame(rows)
+    starfile.write(df, out_star_path, overwrite=True)
+    typer.echo(f"Saved {len(df)} monomer points to:")
+    typer.echo(f"  {out_star_path}")
+
+
+def _resolve_pre_glb(pre: Optional[Path]) -> Path:
+    if pre is not None:
+        return pre
+    candidates = [
+        Path("aunps") / "presynapticmembranes.glb",
+        Path("aunps") / "presynatpticmembranes.glb",
+    ]
+    for c in candidates:
+        if c.exists():
+            return c
+    raise FileNotFoundError(
+        "No presynaptic GLB found. Pass --pre-glb or place "
+        "aunps/presynapticmembranes.glb in the tomogram directory."
+    )
+
+
+def _mesh_points_xyz(glb: Path, stride: int = 40) -> tuple[np.ndarray, np.ndarray]:
+    """Load GLB vertices/normals into tomogram XYZ (same transform as analysis.py)."""
+    import pymeshlab
+
+    ms = pymeshlab.MeshSet()
+    ms.load_new_mesh(str(glb))
+    points = []
+    normals = []
+    for i in range(ms.mesh_number()):
+        ms.set_current_mesh(i)
+        m = ms.current_mesh()
+        pts = m.vertex_matrix().copy()[:, [0, 2, 1]][::stride] * np.array([10.0, -10.0, 10.0])
+        nrm = m.vertex_normal_matrix().copy()[:, [0, 2, 1]][::stride] * np.array([10.0, -10.0, 10.0])
+        points.append(pts)
+        normals.append(nrm)
+    if not points:
+        return _empty_points(), _empty_points()
+    return np.concatenate(points, axis=0), np.concatenate(normals, axis=0)
+
+
+def _cleft_pairs(
+    pre_pts: np.ndarray,
+    pre_nrm: np.ndarray,
+    post_pts: np.ndarray,
+    post_nrm: np.ndarray,
+    distance: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Paired pre/post vertices facing each other within distance (AZ logic)."""
+    from scipy.spatial import cKDTree
+
+    if len(pre_pts) == 0 or len(post_pts) == 0:
+        return _empty_points(), _empty_points()
+
+    pre_tree = cKDTree(pre_pts)
+    post_tree = cKDTree(post_pts)
+    neighbors = pre_tree.query_ball_tree(post_tree, distance)
+
+    pre_keep = []
+    post_keep = []
+    for i, hits in enumerate(neighbors):
+        if not hits:
+            continue
+        for j in hits:
+            diff = pre_pts[i] - post_pts[j]
+            if np.dot(pre_nrm[i], diff) < 0 and np.dot(post_nrm[j], diff) > 0:
+                pre_keep.append(i)
+                post_keep.append(j)
+
+    if not pre_keep:
+        return _empty_points(), _empty_points()
+
+    pre_sel = pre_pts[np.unique(np.asarray(pre_keep, dtype=int))]
+    post_sel = post_pts[np.unique(np.asarray(post_keep, dtype=int))]
+    return pre_sel, post_sel
+
+
+def _mask_between_membranes(
+    volume_zyx: np.ndarray,
+    pre_xyz: np.ndarray,
+    post_xyz: np.ndarray,
+    pad: int = 4,
+) -> np.ndarray:
+    """
+    Keep voxels that lie between nearest pre/post AZ points
+    (projection parameter t in (0, 1)), within the AZ bounding box.
+    Outside voxels are set to the volume median (for minip rendering).
+    """
+    from scipy.spatial import cKDTree
+
+    if len(pre_xyz) == 0 or len(post_xyz) == 0:
+        raise ValueError("No facing pre/post membrane points within distance cutoff.")
+
+    all_xyz = np.concatenate([pre_xyz, post_xyz], axis=0)
+    lo = np.floor(all_xyz.min(axis=0)).astype(int) - pad
+    hi = np.ceil(all_xyz.max(axis=0)).astype(int) + pad
+
+    # volume is Z Y X; points are X Y Z
+    zyx_lo = np.array([lo[2], lo[1], lo[0]])
+    zyx_hi = np.array([hi[2], hi[1], hi[0]])
+    shape = np.asarray(volume_zyx.shape)
+    zyx_lo = np.clip(zyx_lo, 0, shape - 1)
+    zyx_hi = np.clip(zyx_hi, 0, shape - 1)
+
+    pre_tree = cKDTree(pre_xyz)
+    post_tree = cKDTree(post_xyz)
+
+    zz, yy, xx = np.mgrid[
+        zyx_lo[0] : zyx_hi[0] + 1,
+        zyx_lo[1] : zyx_hi[1] + 1,
+        zyx_lo[2] : zyx_hi[2] + 1,
+    ]
+    # voxel centers as X Y Z for KD queries
+    query_xyz = np.column_stack([xx.ravel(), yy.ravel(), zz.ravel()]).astype(float)
+
+    _, i_pre = pre_tree.query(query_xyz, k=1)
+    _, i_post = post_tree.query(query_xyz, k=1)
+    a = pre_xyz[i_pre]
+    b = post_xyz[i_post]
+    ab = b - a
+    ab2 = np.einsum("ij,ij->i", ab, ab)
+    ab2 = np.maximum(ab2, 1e-8)
+    t = np.einsum("ij,ij->i", query_xyz - a, ab) / ab2
+    between = (t > 0.0) & (t < 1.0)
+
+    fill = float(np.median(volume_zyx))
+    out = np.full_like(volume_zyx, fill)
+    mask = np.zeros(volume_zyx.shape, dtype=bool)
+    flat_idx = np.ravel_multi_index(
+        (zz.ravel()[between], yy.ravel()[between], xx.ravel()[between]),
+        volume_zyx.shape,
+    )
+    mask.ravel()[flat_idx] = True
+    out[mask] = volume_zyx[mask]
+    return out
+
+
+@app.command()
+def main(
+    mrc: Path = typer.Option(..., "--mrc", help="Path to BIN4 or target .mrc volume."),
+    star: Path = typer.Option(..., "--star", help="Input STAR file path."),
+    ddw: Optional[Path] = typer.Option(None, "--ddw", help="Optional DDW .mrc volume."),
+    snap_mode: str = typer.Option(
+        "min",
+        "--snap-mode",
+        help="Pick along ray by 'min' or 'max' intensity.",
+        case_sensitive=False,
+    ),
+    save_coords: str = typer.Option(
+        "voxel",
+        "--save-coords",
+        help="'voxel' to save voxel indices, 'world' to save world coords.",
+        case_sensitive=False,
+    ),
+    between_membranes: bool = typer.Option(
+        False,
+        "--between-membranes",
+        help="Mask volume to the region between pre/post synaptic membranes.",
+    ),
+    pre_glb: Optional[Path] = typer.Option(
+        None,
+        "--pre-glb",
+        help="Presynaptic membranes GLB (default: aunps/presynapticmembranes.glb).",
+    ),
+    post_glb: Optional[Path] = typer.Option(
+        None,
+        "--post-glb",
+        help="Postsynaptic membranes GLB (default: aunps/postsynapticmembranes.glb).",
+    ),
+    membrane_distance: float = typer.Option(
+        28.0,
+        "--membrane-distance",
+        help="Max pre/post vertex distance for cleft pairing (same units as render-active-zonograms).",
+    ),
+):
+    snap_mode = snap_mode.lower()
+    save_coords = save_coords.lower()
+
+    if snap_mode not in {"min", "max"}:
+        raise typer.BadParameter("snap-mode must be 'min' or 'max'")
+
+    if save_coords not in {"voxel", "world"}:
+        raise typer.BadParameter("save-coords must be 'voxel' or 'world'")
+
+    if not mrc.exists():
+        raise typer.BadParameter(f"MRC not found: {mrc}")
+
+    if ddw is not None and not ddw.exists():
+        raise typer.BadParameter(f"DDW not found: {ddw}")
+
+    viewer = napari.Viewer()
+
+    img_layer = viewer.open(
+        str(mrc),
+        plugin="napari-mrcfile-reader",
+        name="VOL",
+    )[0]
+
+    img_layer.rendering = "minip"
+    viewer.dims.ndisplay = 3
+
+    if ddw is not None:
+        ddw_layer = viewer.open(
+            str(ddw),
+            plugin="napari-mrcfile-reader",
+            name="DDW",
+        )[0]
+        ddw_layer.rendering = "minip"
+    else:
+        ddw_layer = None
+
+    if between_membranes:
+        pre_path = _resolve_pre_glb(pre_glb)
+        post_path = post_glb or (Path("aunps") / "postsynapticmembranes.glb")
+        if not post_path.exists():
+            raise typer.BadParameter(f"Postsynaptic GLB not found: {post_path}")
+
+        typer.echo(f"Between-membranes mask using:")
+        typer.echo(f"  pre:  {pre_path}")
+        typer.echo(f"  post: {post_path}")
+        typer.echo(f"  membrane-distance: {membrane_distance}")
+
+        pre_pts, pre_nrm = _mesh_points_xyz(pre_path)
+        post_pts, post_nrm = _mesh_points_xyz(post_path)
+        pre_az, post_az = _cleft_pairs(
+            pre_pts, pre_nrm, post_pts, post_nrm, membrane_distance
+        )
+        typer.echo(
+            f"  cleft surface points: pre={len(pre_az)}, post={len(post_az)}"
+        )
+
+        # Work on a writable copy of layer data
+        vol = np.asarray(img_layer.data)
+        masked = _mask_between_membranes(vol, pre_az, post_az)
+        img_layer.data = masked
+        img_layer.name = "VOL_cleft"
+
+        if ddw_layer is not None:
+            ddw_vol = np.asarray(ddw_layer.data)
+            ddw_layer.data = _mask_between_membranes(ddw_vol, pre_az, post_az)
+            ddw_layer.name = "DDW_cleft"
+
+    mon_layer = viewer.add_points(
+        name="Monomers",
+        ndim=3,
+        face_color=[0, 0, 0, 0],
+        border_color="red",
+        size=5,
+    )
+
+    mon_layer.blending = "translucent_no_depth"
+
+    try:
+        pts_xyz = _load_existing_points(star)
+
+        if pts_xyz.size > 0:
+            pts_zyx = pts_xyz[:, [2, 1, 0]]
+
+            pts_world = np.array([
+                img_layer.data_to_world(p)
+                for p in pts_zyx
+            ])
+
+            mon_layer.add(pts_world)
+
+            typer.echo(f"Loaded {len(pts_world)} monomer points from:")
+            typer.echo(f"  {star}")
+
+    except Exception as e:
+        typer.echo(f"Warning: could not load {star}: {e}")
+
+    m_down = False
+
+    @viewer.bind_key("m")
+    def hold_m(event):
+        nonlocal m_down
+        m_down = True
+        yield
+        m_down = False
+
+    def pick_on_layer(active_img_layer, event):
+        start_w, end_w = active_img_layer.get_ray_intersections(
+            position=event.position,
+            view_direction=event.view_direction,
+            dims_displayed=event.dims_displayed,
+            world=True,
+        )
+
+        start_v = active_img_layer.world_to_data(start_w)
+        end_v = active_img_layer.world_to_data(end_w)
+
+        length_vox = np.linalg.norm(end_v - start_v)
+        n_pts = max(8, int(length_vox * 2))
+        line_v = np.linspace(start_v, end_v, n_pts, endpoint=True)
+
+        arr = active_img_layer.data
+        shp = np.array(arr.shape)
+
+        idx = np.clip(np.round(line_v).astype(int), 0, shp - 1)
+        vals = arr[tuple(idx.T)]
+
+        sel = np.argmin(vals) if snap_mode == "min" else np.argmax(vals)
+        best_v = idx[sel].astype(float)
+        return active_img_layer.data_to_world(best_v)
+
+    @viewer.mouse_drag_callbacks.append
+    def on_drag(viewer, event):
+        nonlocal m_down
+
+        if not m_down:
+            return
+
+        active = viewer.layers.selection.active
+
+        if not isinstance(active, napari.layers.Image):
+            active = img_layer
+
+        best_world = pick_on_layer(active, event)
+        mon_layer.add([best_world])
+        mon_layer.selected_data = {}
+
+    @viewer.bind_key("s")
+    def save_points(event=None):
+        out_star = _get_manual_star_path(star)
+        _save_points(
+            out_star_path=out_star,
+            layer=mon_layer,
+            save_coords=save_coords,
+            ref_layer=img_layer,
+        )
+
+    typer.echo("Controls:")
+    typer.echo("  hold 'm' + drag = add monomer")
+    typer.echo("  press 's' = save")
+    typer.echo("  ESC = clear selection")
+    typer.echo("")
+    typer.echo("Coordinate convention:")
+    typer.echo("  STAR file: X Y Z")
+    typer.echo("  Napari/MRC: Z Y X")
+    typer.echo("")
+    typer.echo("Save output:")
+    typer.echo("  input.star -> input_manual.star")
+    if between_membranes:
+        typer.echo("")
+        typer.echo("Between-membranes: ON (volume masked to cleft)")
+
+    napari.run()
+
+
+if __name__ == "__main__":
+    app()
