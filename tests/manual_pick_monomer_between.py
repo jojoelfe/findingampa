@@ -87,18 +87,16 @@ def _load_existing_points(star_path: Path):
 
 
 def _save_points(out_star_path: Path, layer, save_coords: str, ref_layer):
+    """Points layer stores data/voxel ZYX (scale=1), matching STAR voxel indices."""
     rows = []
 
-    def _to_data_zyx(world_zyx):
-        return ref_layer.world_to_data(world_zyx)
+    pts = layer.data if len(layer.data) else _empty_points()
 
-    pts_world = layer.data if len(layer.data) else _empty_points()
-
-    for p_world in pts_world:
+    for p in pts:
         if save_coords == "world":
-            zyx = p_world
+            zyx = ref_layer.data_to_world(p)
         else:
-            zyx = _to_data_zyx(p_world)
+            zyx = p  # already data/voxel ZYX
 
         x = float(zyx[2])
         y = float(zyx[1])
@@ -502,11 +500,13 @@ def main(
     viewer = napari.Viewer()
     viewer.dims.ndisplay = 3
 
+    # Use voxel/data coordinates (scale=1) so picks align with STAR indices.
+    # MRC voxel_size scaling was sending points to the tomogram box edge.
     vol_name = "VOL_cleft" if between_membranes else "VOL"
     img_layer = viewer.add_image(
         vol_data,
         name=vol_name,
-        scale=vol_scale,
+        scale=(1.0, 1.0, 1.0),
         rendering="minip",
     )
 
@@ -516,17 +516,17 @@ def main(
         ddw_layer = viewer.add_image(
             ddw_data,
             name=ddw_name,
-            scale=ddw_scale,
+            scale=(1.0, 1.0, 1.0),
             rendering="minip",
         )
 
     mon_layer = viewer.add_points(
         name="Monomers",
         ndim=3,
-        face_color="magenta",
-        border_color="yellow",
-        size=12,
-        opacity=1.0,
+        face_color=[0, 0, 0, 0],
+        border_color="red",
+        size=5,
+        scale=(1.0, 1.0, 1.0),
     )
     mon_layer.blending = "translucent_no_depth"
     viewer.layers.selection.active = img_layer
@@ -535,16 +535,11 @@ def main(
         pts_xyz = _load_existing_points(star)
 
         if pts_xyz.size > 0:
+            # STAR XYZ -> napari data ZYX (voxels)
             pts_zyx = pts_xyz[:, [2, 1, 0]]
+            mon_layer.add(pts_zyx)
 
-            pts_world = np.array([
-                img_layer.data_to_world(p)
-                for p in pts_zyx
-            ])
-
-            mon_layer.add(pts_world)
-
-            typer.echo(f"Loaded {len(pts_world)} monomer points from:")
+            typer.echo(f"Loaded {len(pts_zyx)} monomer points from:")
             typer.echo(f"  {star}")
 
     except Exception as e:
@@ -584,6 +579,7 @@ def main(
         viewer.status = ""
 
     def pick_on_layer(active_img_layer, event):
+        """Return data/voxel ZYX coordinate to add to the points layer."""
         hits = active_img_layer.get_ray_intersections(
             position=event.position,
             view_direction=event.view_direction,
@@ -608,12 +604,12 @@ def main(
         idx = np.clip(np.round(line_v).astype(int), 0, shp - 1)
         vals = arr[tuple(idx.T)].astype(np.float64)
 
-        used_cleft = False
         if pick_mask is not None:
             in_cleft = pick_mask[tuple(idx.T)]
-            if np.any(in_cleft):
-                vals = np.where(in_cleft, vals, np.inf if snap_mode == "min" else -np.inf)
-                used_cleft = True
+            if not np.any(in_cleft):
+                viewer.status = "pick failed: click through the cleft"
+                return None
+            vals = np.where(in_cleft, vals, np.inf if snap_mode == "min" else -np.inf)
 
         sel = int(np.argmin(vals) if snap_mode == "min" else np.argmax(vals))
         if not np.isfinite(vals[sel]):
@@ -621,21 +617,17 @@ def main(
             return None
 
         best_v = idx[sel].astype(float)
-        best_w = active_img_layer.data_to_world(best_v)
-        viewer.status = (
-            f"picked zyx={best_v.astype(int).tolist()} "
-            f"({'cleft' if used_cleft else 'full ray'})"
-        )
-        return best_w
+        viewer.status = f"picked zyx={best_v.astype(int).tolist()}"
+        return best_v
 
     def _try_add_pick(active_img_layer, event):
         if not m_down["value"]:
             viewer.status = "hold m, then click"
             return
-        best_world = pick_on_layer(active_img_layer, event)
-        if best_world is None:
+        best_zyx = pick_on_layer(active_img_layer, event)
+        if best_zyx is None:
             return
-        mon_layer.add([np.asarray(best_world, dtype=float)])
+        mon_layer.add([np.asarray(best_zyx, dtype=float)])
         mon_layer.refresh()
         mon_layer.selected_data = {}
         viewer.layers.selection.active = active_img_layer
