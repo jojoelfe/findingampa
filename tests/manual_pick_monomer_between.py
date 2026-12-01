@@ -215,24 +215,23 @@ def _cleft_pairs(
     return pre_sel, post_sel
 
 
-def _mask_between_membranes(
-    volume_zyx: np.ndarray,
+def _cleft_voxel_mask(
+    shape_zyx: tuple[int, int, int],
     pre_xyz: np.ndarray,
     post_xyz: np.ndarray,
     pad: int = 4,
-    label: str = "volume",
 ) -> np.ndarray:
     """
-    Keep voxels that lie between nearest pre/post AZ points
+    Boolean mask (ZYX) of voxels between nearest pre/post AZ points
     (projection parameter t in (0, 1)), within the AZ bounding box.
-    Outside voxels are set to the volume median (for minip rendering).
+    Computed once and reused for MRC and DDW.
     """
     from scipy.spatial import cKDTree
 
     if len(pre_xyz) == 0 or len(post_xyz) == 0:
         raise ValueError("No facing pre/post membrane points within distance cutoff.")
 
-    typer.echo(f"  masking {label} {tuple(volume_zyx.shape)}...")
+    typer.echo(f"  computing cleft voxel mask for shape {tuple(shape_zyx)}...")
     all_xyz = np.concatenate([pre_xyz, post_xyz], axis=0)
     lo = np.floor(all_xyz.min(axis=0)).astype(int) - pad
     hi = np.ceil(all_xyz.max(axis=0)).astype(int) + pad
@@ -240,7 +239,7 @@ def _mask_between_membranes(
     # volume is Z Y X; points are X Y Z
     zyx_lo = np.array([lo[2], lo[1], lo[0]])
     zyx_hi = np.array([hi[2], hi[1], hi[0]])
-    shape = np.asarray(volume_zyx.shape)
+    shape = np.asarray(shape_zyx)
     zyx_lo = np.clip(zyx_lo, 0, shape - 1)
     zyx_hi = np.clip(zyx_hi, 0, shape - 1)
     bbox = tuple((zyx_hi - zyx_lo + 1).tolist())
@@ -257,7 +256,6 @@ def _mask_between_membranes(
         zyx_lo[1] : zyx_hi[1] + 1,
         zyx_lo[2] : zyx_hi[2] + 1,
     ]
-    # voxel centers as X Y Z for KD queries
     query_xyz = np.column_stack([xx.ravel(), yy.ravel(), zz.ravel()]).astype(float)
 
     typer.echo(f"    nearest-pre query ({n_query} points)...")
@@ -275,17 +273,27 @@ def _mask_between_membranes(
     n_keep = int(between.sum())
     typer.echo(f"    cleft voxels kept: {n_keep} / {n_query}")
 
-    typer.echo("    writing masked volume...")
-    fill = float(np.median(volume_zyx))
-    out = np.full_like(volume_zyx, fill)
-    mask = np.zeros(volume_zyx.shape, dtype=bool)
+    mask = np.zeros(tuple(shape_zyx), dtype=bool)
     flat_idx = np.ravel_multi_index(
         (zz.ravel()[between], yy.ravel()[between], xx.ravel()[between]),
-        volume_zyx.shape,
+        shape_zyx,
     )
     mask.ravel()[flat_idx] = True
+    typer.echo("    cleft mask ready")
+    return mask
+
+
+def _apply_cleft_mask(
+    volume_zyx: np.ndarray,
+    mask: np.ndarray,
+    label: str = "volume",
+) -> np.ndarray:
+    """Apply a precomputed cleft mask; outside voxels -> volume median."""
+    typer.echo(f"  applying mask to {label}...")
+    fill = float(np.median(volume_zyx))
+    out = np.full_like(volume_zyx, fill)
     out[mask] = volume_zyx[mask]
-    typer.echo(f"    done masking {label}")
+    typer.echo(f"    done {label}")
     return out
 
 
@@ -440,14 +448,19 @@ def main(
                 f"  cleft surface points: pre={len(pre_az)}, post={len(post_az)}"
             )
 
-            vol_data = _mask_between_membranes(vol_data, pre_az, post_az, label="mrc")
+            if ddw_data is not None and ddw_data.shape != vol_data.shape:
+                raise typer.BadParameter(
+                    f"DDW shape {ddw_data.shape} != MRC shape {vol_data.shape}; "
+                    "cleft mask requires matching grids."
+                )
+
+            cleft_mask = _cleft_voxel_mask(vol_data.shape, pre_az, post_az)
+            vol_data = _apply_cleft_mask(vol_data, cleft_mask, label="mrc")
             _write_mrc(vol_cache, vol_data, vol_scale)
             typer.echo(f"  wrote cache: {vol_cache}")
 
             if ddw_data is not None:
-                ddw_data = _mask_between_membranes(
-                    ddw_data, pre_az, post_az, label="ddw"
-                )
+                ddw_data = _apply_cleft_mask(ddw_data, cleft_mask, label="ddw")
                 _write_mrc(ddw_cache, ddw_data, ddw_scale)
                 typer.echo(f"  wrote cache: {ddw_cache}")
 
