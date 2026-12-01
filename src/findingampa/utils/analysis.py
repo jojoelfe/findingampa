@@ -96,6 +96,9 @@ def _grid_sample_zonogram(tomogram_data, grid, grid_selection, shape_whd):
     """Sample a tomogram on an AZ grid; optionally apply a cleft selection mask."""
     import torch
 
+    # BIN4 MRCs may be float16. grid_sample picks its kernel from the volume
+    # dtype and then rejects a float32 grid ("expected scalar type Half but found Float").
+    tomogram_data = tomogram_data.float()
     w, h, d = shape_whd
     grid_sc = grid / (torch.tensor(tomogram_data.shape).flip(dims=(0,)).double() / 2.0) - 1.0
     grid_sc = grid_sc.reshape(1, w, h, d, 3).float()
@@ -103,7 +106,8 @@ def _grid_sample_zonogram(tomogram_data, grid, grid_selection, shape_whd):
     res = torch.nn.functional.grid_sample(tomo_sc, grid_sc, align_corners=True)[0, 0]
     if grid_selection is not None:
         rshape = res.shape
-        res = (res.flatten() * grid_selection).reshape(rshape)
+        sel = torch.as_tensor(grid_selection, device=res.device, dtype=res.dtype)
+        res = (res.flatten() * sel).reshape(rshape)
     res = res.permute(*torch.arange(res.ndim - 1, -1, -1))
     return res
 
@@ -115,9 +119,9 @@ def generate_active_zonograms(tomogram_name, active_zone=None, distance=28):
     import torch
 
     with mrcfile.open(f"{tomogram_name}_full_rec_BP_3DCTF_BIN4_ddw.mrc") as mrc:
-        tomogram_data_ddw = torch.tensor(mrc.data.copy())
+        tomogram_data_ddw = torch.tensor(mrc.data.copy(), dtype=torch.float32)
     with mrcfile.open(f"{tomogram_name}_full_rec_BP_3DCTF_BIN4.mrc") as mrc:
-        tomogram_data_bp = torch.tensor(mrc.data.copy())
+        tomogram_data_bp = torch.tensor(mrc.data.copy(), dtype=torch.float32)
 
     try:
         active_zones = get_active_zone_points(
@@ -190,9 +194,9 @@ def read_manual_active_zones(tomogram_name):
         return []
     
     with mrcfile.open(f"{tomogram_name}_full_rec_BP_3DCTF_BIN4_ddw.mrc") as mrc:
-        tomogram_data_ddw = torch.tensor(mrc.data.copy())
+        tomogram_data_ddw = torch.tensor(mrc.data.copy(), dtype=torch.float32)
     with mrcfile.open(f"{tomogram_name}_full_rec_BP_3DCTF_BIN4.mrc") as mrc:
-        tomogram_data_bp = torch.tensor(mrc.data.copy())
+        tomogram_data_bp = torch.tensor(mrc.data.copy(), dtype=torch.float32)
     if "manual_active_zones" not in data:
         return []
     return_data = []
