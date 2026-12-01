@@ -329,12 +329,13 @@ class Tomotype(str, Enum):
     BP = "BP"
     DDW = "DDW"
 
-@app.command()
-def select_aunp_picks(
+@app.command("select-aunp-thresholds")
+def select_aunp_thresholds(
     tomotype: Tomotype = Tomotype.BP,
     high_pass: Optional[float] = None,
     threshold: float = 3.8
 ):
+    """Threshold template-matched AuNPs per active zone and write selected pick stars/models."""
     import torch
     import mrcfile
     import numpy as np

@@ -939,7 +939,7 @@ def render_active_zonograms(
     active_zonogram_data += manual_azs
 
     for i, az in enumerate(active_zonogram_data):
-        # Default files remain DDW for downstream tools (select-aunp-picks, etc.)
+        # Default files remain DDW for downstream tools (select-aunp-thresholds, etc.)
         mrcfile.write(active_zonogram_folder / f"active_zonogram_{i}.mrc", az[2].numpy(), overwrite=True)
         np.save(
             active_zonogram_folder / f"active_zonogram_{i}.npy",
@@ -999,8 +999,8 @@ def create_manual_active_zone():
     os.system(f"{BLENDER_PATH} {instance_template_file}  -P {Path(__file__).parent / 'bpy_manual_active_zone.py'} --  --findingampa {Path(__file__).parent.parent}")   
 
 
-@app.command()
-def select_aunp_picks(
+@app.command("select-aunp-thresholds")
+def select_aunp_thresholds(
     tomotype: Tomotype = Tomotype.BP,
     high_pass: Optional[float] = None,
     skip_segment_activezone: bool = False,
@@ -1094,8 +1094,8 @@ def select_aunp_picks(
     starfile.write(data_structure, filename)
     print(f"Saved picks to {filename}")
 
-@app.command("select-aunp-thresholds")
-def select_aunp_thresholds(
+@app.command("napari-manual-select-aunps")
+def napari_manual_select_aunps(
     mrc: Optional[Path] = typer.Option(
         None,
         "--mrc",

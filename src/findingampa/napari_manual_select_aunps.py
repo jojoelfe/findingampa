@@ -1,7 +1,7 @@
 """
 Napari manual AuNP / monomer picking (optional cleft masking).
 
-Shipped as: finding_ampa select-aunp-thresholds
+Shipped as: finding_ampa napari-manual-select-aunps
 
 Run from the tomogram directory (so default aunps/*.glb paths resolve).
 
@@ -11,10 +11,10 @@ Defaults (from tomogram cwd):
   --star aunps/aunp_tm_BP_active_zone_0.star
 
 Examples:
-  finding_ampa select-aunp-thresholds
-  finding_ampa select-aunp-thresholds --between-membranes
-  finding_ampa select-aunp-thresholds --between-membranes --refresh-mask
-  finding_ampa select-aunp-thresholds --star aunps/other.star
+  finding_ampa napari-manual-select-aunps
+  finding_ampa napari-manual-select-aunps --between-membranes
+  finding_ampa napari-manual-select-aunps --between-membranes --refresh-mask
+  finding_ampa napari-manual-select-aunps --star aunps/other.star
 
 Controls: hold m + click = add; s = save → input_manual.star
 """
