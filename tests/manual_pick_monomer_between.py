@@ -283,27 +283,27 @@ def main(
     if ddw is not None and not ddw.exists():
         raise typer.BadParameter(f"DDW not found: {ddw}")
 
-    viewer = napari.Viewer()
+    import mrcfile
 
-    img_layer = viewer.open(
-        str(mrc),
-        plugin="napari-mrcfile-reader",
-        name="VOL",
-    )[0]
+    def _load_mrc(path: Path):
+        with mrcfile.open(path, permissive=True) as f:
+            data = np.asarray(f.data).copy()
+            vs = f.voxel_size
+        scale = (
+            float(vs.z) if getattr(vs, "z", 0) else 1.0,
+            float(vs.y) if getattr(vs, "y", 0) else 1.0,
+            float(vs.x) if getattr(vs, "x", 0) else 1.0,
+        )
+        if scale == (0.0, 0.0, 0.0):
+            scale = (1.0, 1.0, 1.0)
+        return data, scale
 
-    img_layer.rendering = "minip"
-    viewer.dims.ndisplay = 3
-
+    vol_data, vol_scale = _load_mrc(mrc)
+    ddw_data, ddw_scale = (None, None)
     if ddw is not None:
-        ddw_layer = viewer.open(
-            str(ddw),
-            plugin="napari-mrcfile-reader",
-            name="DDW",
-        )[0]
-        ddw_layer.rendering = "minip"
-    else:
-        ddw_layer = None
+        ddw_data, ddw_scale = _load_mrc(ddw)
 
+    # Mask before opening napari so the full volume is never shown.
     if between_membranes:
         pre_path = _resolve_pre_glb(pre_glb)
         post_path = post_glb or (Path("aunps") / "postsynapticmembranes.glb")
@@ -314,6 +314,7 @@ def main(
         typer.echo(f"  pre:  {pre_path}")
         typer.echo(f"  post: {post_path}")
         typer.echo(f"  membrane-distance: {membrane_distance}")
+        typer.echo("  computing cleft mask (before napari)...")
 
         pre_pts, pre_nrm = _mesh_points_xyz(pre_path)
         post_pts, post_nrm = _mesh_points_xyz(post_path)
@@ -324,16 +325,31 @@ def main(
             f"  cleft surface points: pre={len(pre_az)}, post={len(post_az)}"
         )
 
-        # Work on a writable copy of layer data
-        vol = np.asarray(img_layer.data)
-        masked = _mask_between_membranes(vol, pre_az, post_az)
-        img_layer.data = masked
-        img_layer.name = "VOL_cleft"
+        vol_data = _mask_between_membranes(vol_data, pre_az, post_az)
+        if ddw_data is not None:
+            ddw_data = _mask_between_membranes(ddw_data, pre_az, post_az)
+        typer.echo("  mask done.")
 
-        if ddw_layer is not None:
-            ddw_vol = np.asarray(ddw_layer.data)
-            ddw_layer.data = _mask_between_membranes(ddw_vol, pre_az, post_az)
-            ddw_layer.name = "DDW_cleft"
+    viewer = napari.Viewer()
+    viewer.dims.ndisplay = 3
+
+    vol_name = "VOL_cleft" if between_membranes else "VOL"
+    img_layer = viewer.add_image(
+        vol_data,
+        name=vol_name,
+        scale=vol_scale,
+        rendering="minip",
+    )
+
+    ddw_layer = None
+    if ddw_data is not None:
+        ddw_name = "DDW_cleft" if between_membranes else "DDW"
+        ddw_layer = viewer.add_image(
+            ddw_data,
+            name=ddw_name,
+            scale=ddw_scale,
+            rendering="minip",
+        )
 
     mon_layer = viewer.add_points(
         name="Monomers",
