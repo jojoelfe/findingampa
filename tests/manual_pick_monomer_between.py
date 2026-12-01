@@ -118,20 +118,27 @@ def _mesh_points_xyz(glb: Path, stride: int = 40) -> tuple[np.ndarray, np.ndarra
     """Load GLB vertices/normals into tomogram XYZ (same transform as analysis.py)."""
     import pymeshlab
 
+    typer.echo(f"  loading mesh: {glb}")
     ms = pymeshlab.MeshSet()
     ms.load_new_mesh(str(glb))
+    n_mesh = ms.mesh_number()
+    typer.echo(f"    {n_mesh} mesh object(s)")
     points = []
     normals = []
-    for i in range(ms.mesh_number()):
+    for i in range(n_mesh):
         ms.set_current_mesh(i)
         m = ms.current_mesh()
         pts = m.vertex_matrix().copy()[:, [0, 2, 1]][::stride] * np.array([10.0, -10.0, 10.0])
         nrm = m.vertex_normal_matrix().copy()[:, [0, 2, 1]][::stride] * np.array([10.0, -10.0, 10.0])
         points.append(pts)
         normals.append(nrm)
+        typer.echo(f"    mesh {i+1}/{n_mesh}: {len(pts)} sampled vertices")
     if not points:
         return _empty_points(), _empty_points()
-    return np.concatenate(points, axis=0), np.concatenate(normals, axis=0)
+    out_p = np.concatenate(points, axis=0)
+    out_n = np.concatenate(normals, axis=0)
+    typer.echo(f"    total vertices: {len(out_p)}")
+    return out_p, out_n
 
 
 def _cleft_pairs(
@@ -147,13 +154,21 @@ def _cleft_pairs(
     if len(pre_pts) == 0 or len(post_pts) == 0:
         return _empty_points(), _empty_points()
 
+    typer.echo(
+        f"  pairing pre/post within distance={distance} "
+        f"({len(pre_pts)} pre × {len(post_pts)} post)..."
+    )
     pre_tree = cKDTree(pre_pts)
     post_tree = cKDTree(post_pts)
     neighbors = pre_tree.query_ball_tree(post_tree, distance)
 
     pre_keep = []
     post_keep = []
+    n_pre = len(neighbors)
+    report_every = max(1, n_pre // 10)
     for i, hits in enumerate(neighbors):
+        if i > 0 and i % report_every == 0:
+            typer.echo(f"    pairing progress: {i}/{n_pre} pre vertices")
         if not hits:
             continue
         for j in hits:
@@ -163,10 +178,14 @@ def _cleft_pairs(
                 post_keep.append(j)
 
     if not pre_keep:
+        typer.echo("    pairing done: no facing pairs found")
         return _empty_points(), _empty_points()
 
     pre_sel = pre_pts[np.unique(np.asarray(pre_keep, dtype=int))]
     post_sel = post_pts[np.unique(np.asarray(post_keep, dtype=int))]
+    typer.echo(
+        f"    pairing done: {len(pre_sel)} pre / {len(post_sel)} post cleft points"
+    )
     return pre_sel, post_sel
 
 
@@ -175,6 +194,7 @@ def _mask_between_membranes(
     pre_xyz: np.ndarray,
     post_xyz: np.ndarray,
     pad: int = 4,
+    label: str = "volume",
 ) -> np.ndarray:
     """
     Keep voxels that lie between nearest pre/post AZ points
@@ -186,6 +206,7 @@ def _mask_between_membranes(
     if len(pre_xyz) == 0 or len(post_xyz) == 0:
         raise ValueError("No facing pre/post membrane points within distance cutoff.")
 
+    typer.echo(f"  masking {label} {tuple(volume_zyx.shape)}...")
     all_xyz = np.concatenate([pre_xyz, post_xyz], axis=0)
     lo = np.floor(all_xyz.min(axis=0)).astype(int) - pad
     hi = np.ceil(all_xyz.max(axis=0)).astype(int) + pad
@@ -196,10 +217,15 @@ def _mask_between_membranes(
     shape = np.asarray(volume_zyx.shape)
     zyx_lo = np.clip(zyx_lo, 0, shape - 1)
     zyx_hi = np.clip(zyx_hi, 0, shape - 1)
+    bbox = tuple((zyx_hi - zyx_lo + 1).tolist())
+    n_query = int(np.prod(bbox))
+    typer.echo(f"    bbox ZYX lo={zyx_lo.tolist()} hi={zyx_hi.tolist()} ({n_query} voxels)")
 
+    typer.echo("    building KD trees...")
     pre_tree = cKDTree(pre_xyz)
     post_tree = cKDTree(post_xyz)
 
+    typer.echo("    enumerating bbox voxels...")
     zz, yy, xx = np.mgrid[
         zyx_lo[0] : zyx_hi[0] + 1,
         zyx_lo[1] : zyx_hi[1] + 1,
@@ -208,8 +234,11 @@ def _mask_between_membranes(
     # voxel centers as X Y Z for KD queries
     query_xyz = np.column_stack([xx.ravel(), yy.ravel(), zz.ravel()]).astype(float)
 
+    typer.echo(f"    nearest-pre query ({n_query} points)...")
     _, i_pre = pre_tree.query(query_xyz, k=1)
+    typer.echo(f"    nearest-post query ({n_query} points)...")
     _, i_post = post_tree.query(query_xyz, k=1)
+    typer.echo("    testing between-membrane projection...")
     a = pre_xyz[i_pre]
     b = post_xyz[i_post]
     ab = b - a
@@ -217,7 +246,10 @@ def _mask_between_membranes(
     ab2 = np.maximum(ab2, 1e-8)
     t = np.einsum("ij,ij->i", query_xyz - a, ab) / ab2
     between = (t > 0.0) & (t < 1.0)
+    n_keep = int(between.sum())
+    typer.echo(f"    cleft voxels kept: {n_keep} / {n_query}")
 
+    typer.echo("    writing masked volume...")
     fill = float(np.median(volume_zyx))
     out = np.full_like(volume_zyx, fill)
     mask = np.zeros(volume_zyx.shape, dtype=bool)
@@ -227,6 +259,7 @@ def _mask_between_membranes(
     )
     mask.ravel()[flat_idx] = True
     out[mask] = volume_zyx[mask]
+    typer.echo(f"    done masking {label}")
     return out
 
 
@@ -298,10 +331,14 @@ def main(
             scale = (1.0, 1.0, 1.0)
         return data, scale
 
+    typer.echo(f"Loading MRC: {mrc}")
     vol_data, vol_scale = _load_mrc(mrc)
+    typer.echo(f"  shape {vol_data.shape}")
     ddw_data, ddw_scale = (None, None)
     if ddw is not None:
+        typer.echo(f"Loading DDW: {ddw}")
         ddw_data, ddw_scale = _load_mrc(ddw)
+        typer.echo(f"  shape {ddw_data.shape}")
 
     # Mask before opening napari so the full volume is never shown.
     if between_membranes:
@@ -325,10 +362,10 @@ def main(
             f"  cleft surface points: pre={len(pre_az)}, post={len(post_az)}"
         )
 
-        vol_data = _mask_between_membranes(vol_data, pre_az, post_az)
+        vol_data = _mask_between_membranes(vol_data, pre_az, post_az, label="mrc")
         if ddw_data is not None:
-            ddw_data = _mask_between_membranes(ddw_data, pre_az, post_az)
-        typer.echo("  mask done.")
+            ddw_data = _mask_between_membranes(ddw_data, pre_az, post_az, label="ddw")
+        typer.echo("  all masking done; opening napari...")
 
     viewer = napari.Viewer()
     viewer.dims.ndisplay = 3
