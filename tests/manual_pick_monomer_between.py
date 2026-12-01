@@ -409,20 +409,27 @@ def main(
         if ddw is not None:
             mask_inputs.append(ddw)
 
-        can_reload = (
-            not refresh_mask
-            and _cache_is_fresh(vol_cache, mask_inputs)
-            and mask_cache.exists()
-            and (ddw_cache is None or _cache_is_fresh(ddw_cache, mask_inputs))
-        )
+        have_vol = vol_cache.exists()
+        have_ddw = ddw_cache is None or ddw_cache.exists()
+        can_reload = (not refresh_mask) and have_vol and have_ddw
 
         if can_reload:
             typer.echo("Between-membranes: reloading cached masked volumes")
             typer.echo(f"  mrc cache: {vol_cache}")
             vol_data, vol_scale = _load_mrc(vol_cache)
             typer.echo(f"  shape {vol_data.shape}")
-            cleft_mask = np.load(mask_cache)
-            typer.echo(f"  mask cache: {mask_cache} ({int(cleft_mask.sum())} voxels)")
+            if mask_cache.exists():
+                cleft_mask = np.load(mask_cache)
+                typer.echo(f"  mask cache: {mask_cache} ({int(cleft_mask.sum())} voxels)")
+            else:
+                # Older caches may lack .npy — infer pick mask from non-fill voxels
+                fill_est = float(np.median(vol_data))
+                cleft_mask = np.abs(vol_data.astype(np.float64) - fill_est) > 1e-3
+                typer.echo(
+                    f"  no mask .npy; inferred pick mask ({int(cleft_mask.sum())} voxels)"
+                )
+                np.save(mask_cache, cleft_mask)
+                typer.echo(f"  wrote mask: {mask_cache}")
             ddw_data, ddw_scale = (None, None)
             if ddw_cache is not None:
                 typer.echo(f"  ddw cache: {ddw_cache}")
@@ -432,7 +439,11 @@ def main(
             if refresh_mask:
                 typer.echo("Between-membranes: --refresh-mask set; recomputing")
             else:
-                typer.echo("Between-membranes: no fresh cache; computing mask")
+                typer.echo("Between-membranes: cache incomplete; computing mask")
+                typer.echo(f"  expected mrc cache: {vol_cache}  exists={have_vol}")
+                if ddw is not None:
+                    typer.echo(f"  expected ddw cache: {ddw_cache}  exists={have_ddw}")
+                typer.echo(f"  cache-dir: {cache_dir.resolve()}")
 
             typer.echo(f"Loading MRC: {mrc}")
             vol_data, vol_scale = _load_mrc(mrc)
