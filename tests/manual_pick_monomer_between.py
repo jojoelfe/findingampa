@@ -287,14 +287,14 @@ def _apply_cleft_mask(
     volume_zyx: np.ndarray,
     mask: np.ndarray,
     label: str = "volume",
-) -> np.ndarray:
+) -> tuple[np.ndarray, float]:
     """Apply a precomputed cleft mask; outside voxels -> volume median."""
     typer.echo(f"  applying mask to {label}...")
     fill = float(np.median(volume_zyx))
     out = np.full_like(volume_zyx, fill)
     out[mask] = volume_zyx[mask]
     typer.echo(f"    done {label}")
-    return out
+    return out, fill
 
 
 @app.command()
@@ -390,6 +390,8 @@ def main(
     def _cleft_cache_path(src: Path) -> Path:
         return cache_dir / f"{src.stem}_cleft_d{membrane_distance:g}.mrc"
 
+    cleft_mask = None
+
     # Mask before opening napari so the full volume is never shown.
     if between_membranes:
         pre_path = _resolve_pre_glb(pre_glb)
@@ -455,12 +457,12 @@ def main(
                 )
 
             cleft_mask = _cleft_voxel_mask(vol_data.shape, pre_az, post_az)
-            vol_data = _apply_cleft_mask(vol_data, cleft_mask, label="mrc")
+            vol_data, _ = _apply_cleft_mask(vol_data, cleft_mask, label="mrc")
             _write_mrc(vol_cache, vol_data, vol_scale)
             typer.echo(f"  wrote cache: {vol_cache}")
 
             if ddw_data is not None:
-                ddw_data = _apply_cleft_mask(ddw_data, cleft_mask, label="ddw")
+                ddw_data, _ = _apply_cleft_mask(ddw_data, cleft_mask, label="ddw")
                 _write_mrc(ddw_cache, ddw_data, ddw_scale)
                 typer.echo(f"  wrote cache: {ddw_cache}")
 
@@ -474,6 +476,13 @@ def main(
             typer.echo(f"Loading DDW: {ddw}")
             ddw_data, ddw_scale = _load_mrc(ddw)
             typer.echo(f"  shape {ddw_data.shape}")
+
+    # When reloading from cache, rebuild a soft pick-mask from non-fill voxels
+    pick_mask = cleft_mask
+    if between_membranes and pick_mask is None:
+        # cache reload path never set cleft_mask; infer from deviation vs median
+        fill_est = float(np.median(vol_data))
+        pick_mask = np.abs(vol_data.astype(np.float64) - fill_est) > 1e-3
 
     viewer = napari.Viewer()
     viewer.dims.ndisplay = 3
@@ -503,8 +512,9 @@ def main(
         border_color="red",
         size=5,
     )
-
     mon_layer.blending = "translucent_no_depth"
+    # Keep image active so Points layer does not swallow pick events
+    viewer.layers.selection.active = img_layer
 
     try:
         pts_xyz = _load_existing_points(star)
@@ -535,17 +545,20 @@ def main(
         m_down = False
 
     def pick_on_layer(active_img_layer, event):
-        start_w, end_w = active_img_layer.get_ray_intersections(
+        hits = active_img_layer.get_ray_intersections(
             position=event.position,
             view_direction=event.view_direction,
             dims_displayed=event.dims_displayed,
             world=True,
         )
+        if hits is None or hits[0] is None or hits[1] is None:
+            return None
 
+        start_w, end_w = hits
         start_v = active_img_layer.world_to_data(start_w)
         end_v = active_img_layer.world_to_data(end_w)
 
-        length_vox = np.linalg.norm(end_v - start_v)
+        length_vox = np.linalg.norm(np.asarray(end_v, dtype=float) - np.asarray(start_v, dtype=float))
         n_pts = max(8, int(length_vox * 2))
         line_v = np.linspace(start_v, end_v, n_pts, endpoint=True)
 
@@ -553,27 +566,41 @@ def main(
         shp = np.array(arr.shape)
 
         idx = np.clip(np.round(line_v).astype(int), 0, shp - 1)
-        vals = arr[tuple(idx.T)]
+        vals = arr[tuple(idx.T)].astype(np.float64)
+
+        # With cleft masking, most of the ray is fill — only snap inside the cleft
+        if pick_mask is not None:
+            in_cleft = pick_mask[tuple(idx.T)]
+            if not np.any(in_cleft):
+                return None
+            vals = np.where(in_cleft, vals, np.inf if snap_mode == "min" else -np.inf)
 
         sel = np.argmin(vals) if snap_mode == "min" else np.argmax(vals)
+        if not np.isfinite(vals[sel]):
+            return None
+
         best_v = idx[sel].astype(float)
         return active_img_layer.data_to_world(best_v)
 
-    @viewer.mouse_drag_callbacks.append
-    def on_drag(viewer, event):
-        nonlocal m_down
-
+    def _try_add_pick(active_img_layer, event):
         if not m_down:
             return
-
-        active = viewer.layers.selection.active
-
-        if not isinstance(active, napari.layers.Image):
-            active = img_layer
-
-        best_world = pick_on_layer(active, event)
+        best_world = pick_on_layer(active_img_layer, event)
+        if best_world is None:
+            return
         mon_layer.add([best_world])
         mon_layer.selected_data = {}
+        viewer.layers.selection.active = active_img_layer
+
+    # Non-generator callback runs on mouse press → hold-m + single click.
+    @viewer.mouse_drag_callbacks.append
+    def on_click(viewer, event):
+        if not m_down:
+            return
+        active = viewer.layers.selection.active
+        if not isinstance(active, napari.layers.Image):
+            active = img_layer
+        _try_add_pick(active, event)
 
     @viewer.bind_key("s")
     def save_points(event=None):
@@ -586,7 +613,7 @@ def main(
         )
 
     typer.echo("Controls:")
-    typer.echo("  hold 'm' + drag = add monomer")
+    typer.echo("  hold 'm' + click = add monomer")
     typer.echo("  press 's' = save")
     typer.echo("  ESC = clear selection")
     typer.echo("")
@@ -599,6 +626,7 @@ def main(
     if between_membranes:
         typer.echo("")
         typer.echo("Between-membranes: ON (volume masked to cleft)")
+        typer.echo("  Tip: keep the VOL/DDW layer selected; snap only hits cleft voxels")
 
     napari.run()
 
