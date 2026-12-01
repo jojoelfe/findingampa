@@ -6,6 +6,32 @@ Same as tests/manual_pick_monomer.py, plus optional --between-membranes:
 when set, the displayed volume is masked to the region between the
 presynaptic and postsynaptic membrane meshes (synaptic cleft).
 
+Run from the tomogram directory (so default aunps/*.glb paths resolve).
+
+Examples:
+  # Same behavior as manual_pick_monomer.py
+  python tests/manual_pick_monomer_between.py \\
+    --mrc TOMO_full_rec_BP_3DCTF_BIN4.mrc \\
+    --star aunps/some_picks.star
+
+  # Mask to cleft between membranes (also masks --ddw if given)
+  python tests/manual_pick_monomer_between.py \\
+    --mrc TOMO_full_rec_BP_3DCTF_BIN4.mrc \\
+    --ddw TOMO_full_rec_BP_3DCTF_BIN4_ddw.mrc \\
+    --star aunps/some_picks.star \\
+    --between-membranes
+
+  # Rerun: reloads cached masks from cleft_masks/ if still fresh
+  # Force recompute:
+  python tests/manual_pick_monomer_between.py ... --between-membranes --refresh-mask
+
+Optional:
+  --pre-glb / --post-glb     membrane meshes (default aunps/pre|postsynapticmembranes.glb)
+  --membrane-distance 28    same units/default as render-active-zonograms
+  --cache-dir cleft_masks   where masked .mrc files are stored
+  --snap-mode min|max
+  --save-coords voxel|world
+
 STAR coordinates are true X Y Z.
 Napari/MRC data coordinates are Z Y X.
 
@@ -300,6 +326,16 @@ def main(
         "--membrane-distance",
         help="Max pre/post vertex distance for cleft pairing (same units as render-active-zonograms).",
     ),
+    refresh_mask: bool = typer.Option(
+        False,
+        "--refresh-mask",
+        help="Recompute and overwrite cached cleft-masked volumes.",
+    ),
+    cache_dir: Path = typer.Option(
+        Path("cleft_masks"),
+        "--cache-dir",
+        help="Directory for cached cleft-masked .mrc files.",
+    ),
 ):
     snap_mode = snap_mode.lower()
     save_coords = save_coords.lower()
@@ -331,14 +367,20 @@ def main(
             scale = (1.0, 1.0, 1.0)
         return data, scale
 
-    typer.echo(f"Loading MRC: {mrc}")
-    vol_data, vol_scale = _load_mrc(mrc)
-    typer.echo(f"  shape {vol_data.shape}")
-    ddw_data, ddw_scale = (None, None)
-    if ddw is not None:
-        typer.echo(f"Loading DDW: {ddw}")
-        ddw_data, ddw_scale = _load_mrc(ddw)
-        typer.echo(f"  shape {ddw_data.shape}")
+    def _write_mrc(path: Path, data: np.ndarray, scale):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with mrcfile.new(path, overwrite=True) as f:
+            f.set_data(np.asarray(data, dtype=np.float32))
+            f.voxel_size = (scale[2], scale[1], scale[0])  # x, y, z
+
+    def _cache_is_fresh(cache_path: Path, inputs: list[Path]) -> bool:
+        if not cache_path.exists():
+            return False
+        cache_mtime = cache_path.stat().st_mtime
+        return all(cache_mtime >= p.stat().st_mtime for p in inputs if p.exists())
+
+    def _cleft_cache_path(src: Path) -> Path:
+        return cache_dir / f"{src.stem}_cleft_d{membrane_distance:g}.mrc"
 
     # Mask before opening napari so the full volume is never shown.
     if between_membranes:
@@ -347,25 +389,78 @@ def main(
         if not post_path.exists():
             raise typer.BadParameter(f"Postsynaptic GLB not found: {post_path}")
 
-        typer.echo(f"Between-membranes mask using:")
-        typer.echo(f"  pre:  {pre_path}")
-        typer.echo(f"  post: {post_path}")
-        typer.echo(f"  membrane-distance: {membrane_distance}")
-        typer.echo("  computing cleft mask (before napari)...")
+        vol_cache = _cleft_cache_path(mrc)
+        ddw_cache = _cleft_cache_path(ddw) if ddw is not None else None
+        mask_inputs = [mrc, pre_path, post_path]
+        if ddw is not None:
+            mask_inputs.append(ddw)
 
-        pre_pts, pre_nrm = _mesh_points_xyz(pre_path)
-        post_pts, post_nrm = _mesh_points_xyz(post_path)
-        pre_az, post_az = _cleft_pairs(
-            pre_pts, pre_nrm, post_pts, post_nrm, membrane_distance
-        )
-        typer.echo(
-            f"  cleft surface points: pre={len(pre_az)}, post={len(post_az)}"
+        can_reload = (
+            not refresh_mask
+            and _cache_is_fresh(vol_cache, mask_inputs)
+            and (ddw_cache is None or _cache_is_fresh(ddw_cache, mask_inputs))
         )
 
-        vol_data = _mask_between_membranes(vol_data, pre_az, post_az, label="mrc")
-        if ddw_data is not None:
-            ddw_data = _mask_between_membranes(ddw_data, pre_az, post_az, label="ddw")
-        typer.echo("  all masking done; opening napari...")
+        if can_reload:
+            typer.echo("Between-membranes: reloading cached masked volumes")
+            typer.echo(f"  mrc cache: {vol_cache}")
+            vol_data, vol_scale = _load_mrc(vol_cache)
+            typer.echo(f"  shape {vol_data.shape}")
+            ddw_data, ddw_scale = (None, None)
+            if ddw_cache is not None:
+                typer.echo(f"  ddw cache: {ddw_cache}")
+                ddw_data, ddw_scale = _load_mrc(ddw_cache)
+                typer.echo(f"  shape {ddw_data.shape}")
+        else:
+            if refresh_mask:
+                typer.echo("Between-membranes: --refresh-mask set; recomputing")
+            else:
+                typer.echo("Between-membranes: no fresh cache; computing mask")
+
+            typer.echo(f"Loading MRC: {mrc}")
+            vol_data, vol_scale = _load_mrc(mrc)
+            typer.echo(f"  shape {vol_data.shape}")
+            ddw_data, ddw_scale = (None, None)
+            if ddw is not None:
+                typer.echo(f"Loading DDW: {ddw}")
+                ddw_data, ddw_scale = _load_mrc(ddw)
+                typer.echo(f"  shape {ddw_data.shape}")
+
+            typer.echo(f"Between-membranes mask using:")
+            typer.echo(f"  pre:  {pre_path}")
+            typer.echo(f"  post: {post_path}")
+            typer.echo(f"  membrane-distance: {membrane_distance}")
+
+            pre_pts, pre_nrm = _mesh_points_xyz(pre_path)
+            post_pts, post_nrm = _mesh_points_xyz(post_path)
+            pre_az, post_az = _cleft_pairs(
+                pre_pts, pre_nrm, post_pts, post_nrm, membrane_distance
+            )
+            typer.echo(
+                f"  cleft surface points: pre={len(pre_az)}, post={len(post_az)}"
+            )
+
+            vol_data = _mask_between_membranes(vol_data, pre_az, post_az, label="mrc")
+            _write_mrc(vol_cache, vol_data, vol_scale)
+            typer.echo(f"  wrote cache: {vol_cache}")
+
+            if ddw_data is not None:
+                ddw_data = _mask_between_membranes(
+                    ddw_data, pre_az, post_az, label="ddw"
+                )
+                _write_mrc(ddw_cache, ddw_data, ddw_scale)
+                typer.echo(f"  wrote cache: {ddw_cache}")
+
+            typer.echo("  all masking done; opening napari...")
+    else:
+        typer.echo(f"Loading MRC: {mrc}")
+        vol_data, vol_scale = _load_mrc(mrc)
+        typer.echo(f"  shape {vol_data.shape}")
+        ddw_data, ddw_scale = (None, None)
+        if ddw is not None:
+            typer.echo(f"Loading DDW: {ddw}")
+            ddw_data, ddw_scale = _load_mrc(ddw)
+            typer.echo(f"  shape {ddw_data.shape}")
 
     viewer = napari.Viewer()
     viewer.dims.ndisplay = 3
