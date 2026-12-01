@@ -390,6 +390,9 @@ def main(
     def _cleft_cache_path(src: Path) -> Path:
         return cache_dir / f"{src.stem}_cleft_d{membrane_distance:g}.mrc"
 
+    def _mask_cache_path(src: Path) -> Path:
+        return cache_dir / f"{src.stem}_cleft_d{membrane_distance:g}_mask.npy"
+
     cleft_mask = None
 
     # Mask before opening napari so the full volume is never shown.
@@ -400,6 +403,7 @@ def main(
             raise typer.BadParameter(f"Postsynaptic GLB not found: {post_path}")
 
         vol_cache = _cleft_cache_path(mrc)
+        mask_cache = _mask_cache_path(mrc)
         ddw_cache = _cleft_cache_path(ddw) if ddw is not None else None
         mask_inputs = [mrc, pre_path, post_path]
         if ddw is not None:
@@ -408,6 +412,7 @@ def main(
         can_reload = (
             not refresh_mask
             and _cache_is_fresh(vol_cache, mask_inputs)
+            and mask_cache.exists()
             and (ddw_cache is None or _cache_is_fresh(ddw_cache, mask_inputs))
         )
 
@@ -416,6 +421,8 @@ def main(
             typer.echo(f"  mrc cache: {vol_cache}")
             vol_data, vol_scale = _load_mrc(vol_cache)
             typer.echo(f"  shape {vol_data.shape}")
+            cleft_mask = np.load(mask_cache)
+            typer.echo(f"  mask cache: {mask_cache} ({int(cleft_mask.sum())} voxels)")
             ddw_data, ddw_scale = (None, None)
             if ddw_cache is not None:
                 typer.echo(f"  ddw cache: {ddw_cache}")
@@ -459,7 +466,9 @@ def main(
             cleft_mask = _cleft_voxel_mask(vol_data.shape, pre_az, post_az)
             vol_data, _ = _apply_cleft_mask(vol_data, cleft_mask, label="mrc")
             _write_mrc(vol_cache, vol_data, vol_scale)
+            np.save(mask_cache, cleft_mask)
             typer.echo(f"  wrote cache: {vol_cache}")
+            typer.echo(f"  wrote mask:  {mask_cache}")
 
             if ddw_data is not None:
                 ddw_data, _ = _apply_cleft_mask(ddw_data, cleft_mask, label="ddw")
@@ -477,12 +486,7 @@ def main(
             ddw_data, ddw_scale = _load_mrc(ddw)
             typer.echo(f"  shape {ddw_data.shape}")
 
-    # When reloading from cache, rebuild a soft pick-mask from non-fill voxels
     pick_mask = cleft_mask
-    if between_membranes and pick_mask is None:
-        # cache reload path never set cleft_mask; infer from deviation vs median
-        fill_est = float(np.median(vol_data))
-        pick_mask = np.abs(vol_data.astype(np.float64) - fill_est) > 1e-3
 
     viewer = napari.Viewer()
     viewer.dims.ndisplay = 3
@@ -508,12 +512,12 @@ def main(
     mon_layer = viewer.add_points(
         name="Monomers",
         ndim=3,
-        face_color=[0, 0, 0, 0],
-        border_color="red",
-        size=5,
+        face_color="magenta",
+        border_color="yellow",
+        size=12,
+        opacity=1.0,
     )
     mon_layer.blending = "translucent_no_depth"
-    # Keep image active so Points layer does not swallow pick events
     viewer.layers.selection.active = img_layer
 
     try:
@@ -535,14 +539,38 @@ def main(
     except Exception as e:
         typer.echo(f"Warning: could not load {star}: {e}")
 
-    m_down = False
+    m_down = {"value": False}
+
+    # Qt key filter: more reliable than bind_key when the canvas steals focus
+    from qtpy.QtCore import QObject, QEvent, Qt
+
+    class _MKeyFilter(QObject):
+        def eventFilter(self, obj, event):
+            if event.type() == QEvent.KeyPress and not event.isAutoRepeat():
+                if event.key() == Qt.Key_M:
+                    m_down["value"] = True
+                    viewer.status = "m held — click to pick"
+            elif event.type() == QEvent.KeyRelease and not event.isAutoRepeat():
+                if event.key() == Qt.Key_M:
+                    m_down["value"] = False
+                    viewer.status = ""
+            return False
+
+    _m_filter = _MKeyFilter()
+    viewer.window._qt_window.installEventFilter(_m_filter)
+    # also on the canvas widget
+    try:
+        viewer.window._qt_viewer.canvas.native.installEventFilter(_m_filter)
+    except Exception:
+        pass
 
     @viewer.bind_key("m")
     def hold_m(event):
-        nonlocal m_down
-        m_down = True
+        m_down["value"] = True
+        viewer.status = "m held — click to pick"
         yield
-        m_down = False
+        m_down["value"] = False
+        viewer.status = ""
 
     def pick_on_layer(active_img_layer, event):
         hits = active_img_layer.get_ray_intersections(
@@ -552,14 +580,15 @@ def main(
             world=True,
         )
         if hits is None or hits[0] is None or hits[1] is None:
+            viewer.status = "pick failed: no ray intersection"
             return None
 
         start_w, end_w = hits
-        start_v = active_img_layer.world_to_data(start_w)
-        end_v = active_img_layer.world_to_data(end_w)
+        start_v = np.asarray(active_img_layer.world_to_data(start_w), dtype=float)
+        end_v = np.asarray(active_img_layer.world_to_data(end_w), dtype=float)
 
-        length_vox = np.linalg.norm(np.asarray(end_v, dtype=float) - np.asarray(start_v, dtype=float))
-        n_pts = max(8, int(length_vox * 2))
+        length_vox = np.linalg.norm(end_v - start_v)
+        n_pts = max(32, int(length_vox * 4))
         line_v = np.linspace(start_v, end_v, n_pts, endpoint=True)
 
         arr = active_img_layer.data
@@ -568,35 +597,42 @@ def main(
         idx = np.clip(np.round(line_v).astype(int), 0, shp - 1)
         vals = arr[tuple(idx.T)].astype(np.float64)
 
-        # With cleft masking, most of the ray is fill — only snap inside the cleft
+        used_cleft = False
         if pick_mask is not None:
             in_cleft = pick_mask[tuple(idx.T)]
-            if not np.any(in_cleft):
-                return None
-            vals = np.where(in_cleft, vals, np.inf if snap_mode == "min" else -np.inf)
+            if np.any(in_cleft):
+                vals = np.where(in_cleft, vals, np.inf if snap_mode == "min" else -np.inf)
+                used_cleft = True
 
-        sel = np.argmin(vals) if snap_mode == "min" else np.argmax(vals)
+        sel = int(np.argmin(vals) if snap_mode == "min" else np.argmax(vals))
         if not np.isfinite(vals[sel]):
+            viewer.status = "pick failed: no finite voxel on ray"
             return None
 
         best_v = idx[sel].astype(float)
-        return active_img_layer.data_to_world(best_v)
+        best_w = active_img_layer.data_to_world(best_v)
+        viewer.status = (
+            f"picked zyx={best_v.astype(int).tolist()} "
+            f"({'cleft' if used_cleft else 'full ray'})"
+        )
+        return best_w
 
     def _try_add_pick(active_img_layer, event):
-        if not m_down:
+        if not m_down["value"]:
+            viewer.status = "hold m, then click"
             return
         best_world = pick_on_layer(active_img_layer, event)
         if best_world is None:
             return
-        mon_layer.add([best_world])
+        mon_layer.add([np.asarray(best_world, dtype=float)])
+        mon_layer.refresh()
         mon_layer.selected_data = {}
         viewer.layers.selection.active = active_img_layer
+        typer.echo(f"Added pick ({len(mon_layer.data)} total)")
 
-    # Non-generator callback runs on mouse press → hold-m + single click.
     @viewer.mouse_drag_callbacks.append
     def on_click(viewer, event):
-        if not m_down:
-            return
+        # fire once on press (non-generator) = single left-click
         active = viewer.layers.selection.active
         if not isinstance(active, napari.layers.Image):
             active = img_layer
@@ -613,9 +649,10 @@ def main(
         )
 
     typer.echo("Controls:")
-    typer.echo("  hold 'm' + click = add monomer")
+    typer.echo("  hold 'm' + left-click = add monomer")
     typer.echo("  press 's' = save")
     typer.echo("  ESC = clear selection")
+    typer.echo("  (click the volume view first so key focus is on the viewer)")
     typer.echo("")
     typer.echo("Coordinate convention:")
     typer.echo("  STAR file: X Y Z")
@@ -626,7 +663,6 @@ def main(
     if between_membranes:
         typer.echo("")
         typer.echo("Between-membranes: ON (volume masked to cleft)")
-        typer.echo("  Tip: keep the VOL/DDW layer selected; snap only hits cleft voxels")
 
     napari.run()
 
