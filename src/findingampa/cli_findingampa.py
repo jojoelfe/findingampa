@@ -921,12 +921,28 @@ def render_active_zonograms(
     active_zonogram_data += manual_azs
 
     for i, az in enumerate(active_zonogram_data):
+        # Default files remain DDW for downstream tools (select-aunp-picks, etc.)
         mrcfile.write(active_zonogram_folder / f"active_zonogram_{i}.mrc", az[2].numpy(), overwrite=True)
-        np.save(active_zonogram_folder / f"active_zonogram_{i}.npy",{"cs": az[0], "center": az[1], "objects": az[3]}, allow_pickle=True)
-
+        np.save(
+            active_zonogram_folder / f"active_zonogram_{i}.npy",
+            {"cs": az[0], "center": az[1], "objects": az[3]},
+            allow_pickle=True,
+        )
         fig = render_active_zonograms(az)
-
         fig.savefig(active_zonogram_folder / f"active_zonogram_{i}.png")
+
+        # Also save non-DDW (raw BIN4) tomogram cutout (same AZ geometry)
+        if len(az) > 4 and az[4] is not None:
+            mrcfile.write(
+                active_zonogram_folder / f"active_zonogram_{i}_NOddw.mrc",
+                az[4].numpy(),
+                overwrite=True,
+            )
+            fig_bp = render_active_zonograms((az[0], az[1], az[4], az[3]))
+            fig_bp.savefig(active_zonogram_folder / f"active_zonogram_{i}_NOddw.png")
+            print(f"Saved DDW + NOddw active zonogram {i}")
+        else:
+            print(f"Saved DDW active zonogram {i} (no NOddw volume in result)")
 
         mems_ann_blend = Path.cwd() / "aunps" / f"{tomo_name}_MemsAnn.blend"
         if not mems_ann_blend.exists():
@@ -998,8 +1014,8 @@ def select_aunp_picks(
     aunp_data = starfile.read(aunpfilename_filename)
     aunp_data = refine_aunp_peaks(aunp_data)
 
-    azs = Path("active_zonograms").glob("active_zonogram_*.mrc")
-    azs = list(azs)
+    from findingampa.utils.analysis import list_active_zonogram_mrcs
+    azs = list_active_zonogram_mrcs()
     
     print(f"Selecting AuNPS in {len(azs)} active zones")
     az_picks = []
@@ -1065,11 +1081,10 @@ def update_manual_aunp_picks(
     import torch
     import mrcfile
     import numpy as np
-    from findingampa.utils.analysis import overlay_manual_aunps_update
+    from findingampa.utils.analysis import overlay_manual_aunps_update, list_active_zonogram_mrcs
     from findingampa.utils.tm3d import refine_aunp_peaks
 
-    azs = Path("active_zonograms").glob("active_zonogram_*.mrc")
-    azs = list(azs)
+    azs = list_active_zonogram_mrcs()
 
     print(f"Updating manual AuNPS overlays in {len(azs)} active zones")
     for az in azs:

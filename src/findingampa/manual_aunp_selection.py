@@ -72,7 +72,8 @@ if plane1_elimination:
 if plane2_elimination:
     sel_aunps = sel_aunps[sel_aunps["faTomo_Surface2"] > plane2_distance_cutoff]
 
-for az in Path("active_zonograms").glob("active_zonogram_*.mrc"):
+from findingampa.utils.analysis import list_active_zonogram_mrcs
+for az in list_active_zonogram_mrcs():
     res_ddw, rshape = load_tomogram(az)
     fig = render_active_zonograms((None,None,res_ddw))
     az_data = np.load(az.with_suffix(".npy") ,allow_pickle=True)

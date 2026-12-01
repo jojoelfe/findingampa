@@ -1,4 +1,17 @@
 import numpy as np
+import re
+from pathlib import Path
+
+
+def list_active_zonogram_mrcs(folder="active_zonograms"):
+    """DDW zonogram MRCs only (exclude *_NOddw.mrc companions)."""
+    folder = Path(folder)
+    return sorted(
+        p
+        for p in folder.glob("active_zonogram_*.mrc")
+        if re.fullmatch(r"active_zonogram_\d+", p.stem)
+    )
+
 
 def get_active_zone_points(presynaptic_glb, postsynaptic_glb, distance=28, active_zone=None):
     from scipy.spatial import cKDTree
@@ -79,15 +92,33 @@ def create_coordinate_system_from_points(presynaptic_points, postsynaptic_points
 
     return (np.array([xp, yp, norm_vector]), ap_center)
 
+def _grid_sample_zonogram(tomogram_data, grid, grid_selection, shape_whd):
+    """Sample a tomogram on an AZ grid; optionally apply a cleft selection mask."""
+    import torch
+
+    w, h, d = shape_whd
+    grid_sc = grid / (torch.tensor(tomogram_data.shape).flip(dims=(0,)).double() / 2.0) - 1.0
+    grid_sc = grid_sc.reshape(1, w, h, d, 3).float()
+    tomo_sc = tomogram_data.reshape(1, 1, *tomogram_data.shape)
+    res = torch.nn.functional.grid_sample(tomo_sc, grid_sc, align_corners=True)[0, 0]
+    if grid_selection is not None:
+        rshape = res.shape
+        res = (res.flatten() * grid_selection).reshape(rshape)
+    res = res.permute(*torch.arange(res.ndim - 1, -1, -1))
+    return res
+
+
 def generate_active_zonograms(tomogram_name, active_zone=None, distance=28):
     from pathlib import Path
     import mrcfile
     from scipy.spatial import cKDTree
     import torch
 
-
     with mrcfile.open(f"{tomogram_name}_full_rec_BP_3DCTF_BIN4_ddw.mrc") as mrc:
         tomogram_data_ddw = torch.tensor(mrc.data.copy())
+    with mrcfile.open(f"{tomogram_name}_full_rec_BP_3DCTF_BIN4.mrc") as mrc:
+        tomogram_data_bp = torch.tensor(mrc.data.copy())
+
     try:
         active_zones = get_active_zone_points(
             Path("aunps") / "presynapticmembranes.glb",
@@ -136,20 +167,15 @@ def generate_active_zonograms(tomogram_name, active_zone=None, distance=28):
 
         grid_selection = np.logical_and(pre_dis < 40, post_dis < 40)
 
-        grid_sc = grid / (torch.tensor(tomogram_data_ddw.shape).flip(dims=(0,)).double() / 2.0 ) - 1.0
-
-
-        grid_sc = grid_sc.reshape(1,w,h,d,3).float()
-        tomogram_data_ddw_sc = tomogram_data_ddw.reshape(1,1, *tomogram_data_ddw.shape)
-        print("Starting grid sample")
-        res_ddw = torch.nn.functional.grid_sample(tomogram_data_ddw_sc, grid_sc,align_corners=True)
-        
-        res_ddw = res_ddw [0,0]
-        rshape = res_ddw.shape
-        res_ddw = res_ddw.flatten() * grid_selection
-        res_ddw = res_ddw.reshape(rshape)
-        res_ddw = res_ddw.permute(*torch.arange(res_ddw.ndim - 1, -1, -1))
-        return_data.append((coordinate_system, ap_center, res_ddw, paz))
+        print("Starting grid sample (DDW + BIN4)")
+        res_ddw = _grid_sample_zonogram(
+            tomogram_data_ddw, grid, grid_selection, (w, h, d)
+        )
+        res_bp = _grid_sample_zonogram(
+            tomogram_data_bp, grid, grid_selection, (w, h, d)
+        )
+        # (cs, center, ddw_volume, objects, bin4_volume)
+        return_data.append((coordinate_system, ap_center, res_ddw, paz, res_bp))
     print("Done gaz")
     return return_data
 
@@ -165,6 +191,8 @@ def read_manual_active_zones(tomogram_name):
     
     with mrcfile.open(f"{tomogram_name}_full_rec_BP_3DCTF_BIN4_ddw.mrc") as mrc:
         tomogram_data_ddw = torch.tensor(mrc.data.copy())
+    with mrcfile.open(f"{tomogram_name}_full_rec_BP_3DCTF_BIN4.mrc") as mrc:
+        tomogram_data_bp = torch.tensor(mrc.data.copy())
     if "manual_active_zones" not in data:
         return []
     return_data = []
@@ -180,20 +208,12 @@ def read_manual_active_zones(tomogram_name):
         grid = mg @ torch.tensor(rotation) + torch.tensor(center)
         if grid.shape[1] > 90000000:
             raise ValueError("Too many points to plot")
-       
 
-        grid_sc = grid / (torch.tensor(tomogram_data_ddw.shape).flip(dims=(0,)).double() / 2.0 ) - 1.0
-
-
-        grid_sc = grid_sc.reshape(1,int(size[0]),int(size[1]),int(size[2]),3).float()
-        tomogram_data_ddw_sc = tomogram_data_ddw.reshape(1,1, *tomogram_data_ddw.shape)
-        print("Starting grid sample")
-        res_ddw = torch.nn.functional.grid_sample(tomogram_data_ddw_sc, grid_sc,align_corners=True)
-        
-        res_ddw = res_ddw [0,0]
-       
-        res_ddw = res_ddw.permute(*torch.arange(res_ddw.ndim - 1, -1, -1))
-        return_data.append((rotation, center, res_ddw, ()))
+        print("Starting grid sample (manual AZ, DDW + BIN4)")
+        whd = (int(size[0]), int(size[1]), int(size[2]))
+        res_ddw = _grid_sample_zonogram(tomogram_data_ddw, grid, None, whd)
+        res_bp = _grid_sample_zonogram(tomogram_data_bp, grid, None, whd)
+        return_data.append((rotation, center, res_ddw, (), res_bp))
     return return_data
 
 def render_active_zonograms(active_zone_data):
