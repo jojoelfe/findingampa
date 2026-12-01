@@ -888,7 +888,13 @@ def correct_pixelsizes(
         print("ERROR!: Pixel sizes not corrected")
 
 @app.command()
-def render_active_zonograms():
+def render_active_zonograms(
+    distance: float = typer.Option(
+        28.0,
+        "--distance",
+        help="Max pre/post membrane vertex distance for active-zone pairing (default: 28).",
+    ),
+):
     import bpy
     import mrcfile
     import numpy as np
@@ -903,7 +909,8 @@ def render_active_zonograms():
 
     from findingampa.utils.analysis import generate_active_zonograms, render_active_zonograms, render_active_zone_extend_via_blender, read_manual_active_zones
 
-    active_zonogram_data = generate_active_zonograms(tomo_name)
+    print(f"Using membrane distance cutoff: {distance}")
+    active_zonogram_data = generate_active_zonograms(tomo_name, distance=distance)
 
     print(f"{len(active_zonogram_data)} active zonograms generated")
 

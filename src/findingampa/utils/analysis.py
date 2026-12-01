@@ -32,7 +32,7 @@ def get_active_zone_points(presynaptic_glb, postsynaptic_glb, distance=28, activ
 
         pre_tree = cKDTree(pre_points)
         post_tree = cKDTree(post_points)
-        active_zone = pre_tree.query_ball_tree(post_tree, 28)
+        active_zone = pre_tree.query_ball_tree(post_tree, distance)
         pre_points_in_active_zone = []
         post_poins_in_active_zone = []
         for i,a in enumerate(active_zone):
@@ -79,7 +79,7 @@ def create_coordinate_system_from_points(presynaptic_points, postsynaptic_points
 
     return (np.array([xp, yp, norm_vector]), ap_center)
 
-def generate_active_zonograms(tomogram_name, active_zone = None):
+def generate_active_zonograms(tomogram_name, active_zone=None, distance=28):
     from pathlib import Path
     import mrcfile
     from scipy.spatial import cKDTree
@@ -89,9 +89,19 @@ def generate_active_zonograms(tomogram_name, active_zone = None):
     with mrcfile.open(f"{tomogram_name}_full_rec_BP_3DCTF_BIN4_ddw.mrc") as mrc:
         tomogram_data_ddw = torch.tensor(mrc.data.copy())
     try:
-        active_zones = get_active_zone_points( Path("aunps") / "presynapticmembranes.glb", Path("aunps") / "postsynapticmembranes.glb",active_zone=active_zone)
+        active_zones = get_active_zone_points(
+            Path("aunps") / "presynapticmembranes.glb",
+            Path("aunps") / "postsynapticmembranes.glb",
+            distance=distance,
+            active_zone=active_zone,
+        )
     except Exception as e:
-        active_zones = get_active_zone_points( Path("aunps") / "presynatpticmembranes.glb", Path("aunps") / "postsynapticmembranes.glb",active_zone=active_zone)
+        active_zones = get_active_zone_points(
+            Path("aunps") / "presynatpticmembranes.glb",
+            Path("aunps") / "postsynapticmembranes.glb",
+            distance=distance,
+            active_zone=active_zone,
+        )
     return_data = []
     for i, az in enumerate(active_zones):
         pre_points, post_points, paz = az
