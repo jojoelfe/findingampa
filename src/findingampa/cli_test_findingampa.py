@@ -329,8 +329,8 @@ class Tomotype(str, Enum):
     BP = "BP"
     DDW = "DDW"
 
-@app.command("select-aunp-thresholds")
-def select_aunp_thresholds(
+@app.command("select-aunp-picks")
+def select_aunp_picks(
     tomotype: Tomotype = Tomotype.BP,
     high_pass: Optional[float] = None,
     threshold: float = 3.8

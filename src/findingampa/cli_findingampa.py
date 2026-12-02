@@ -939,7 +939,7 @@ def render_active_zonograms(
     active_zonogram_data += manual_azs
 
     for i, az in enumerate(active_zonogram_data):
-        # Default files remain DDW for downstream tools (select-aunp-thresholds, etc.)
+        # Default files remain DDW for downstream tools (select-aunp-picks, etc.)
         mrcfile.write(active_zonogram_folder / f"active_zonogram_{i}.mrc", az[2].numpy(), overwrite=True)
         np.save(
             active_zonogram_folder / f"active_zonogram_{i}.npy",
@@ -999,8 +999,8 @@ def create_manual_active_zone():
     os.system(f"{BLENDER_PATH} {instance_template_file}  -P {Path(__file__).parent / 'bpy_manual_active_zone.py'} --  --findingampa {Path(__file__).parent.parent}")   
 
 
-@app.command("select-aunp-thresholds")
-def select_aunp_thresholds(
+@app.command("select-aunp-picks")
+def select_aunp_picks(
     tomotype: Tomotype = Tomotype.BP,
     high_pass: Optional[float] = None,
     skip_segment_activezone: bool = False,
@@ -1216,9 +1216,9 @@ def update_manual_aunp_picks(
         fig.savefig(diagnost_figure_filename)
         print(f"Saved diagnostic image {diagnost_figure_filename}")
 
-@app.command()
-def manual_aunp_selection():
-    """Launch the Streamlit UI for reviewing/selecting AuNP picks."""
+@app.command("select-aunp-thresholds")
+def select_aunp_thresholds():
+    """Launch the Streamlit UI for adjusting AuNP pick thresholds."""
     from streamlit.web import cli
 
     cli.main(["run", str(Path(__file__).parent / "manual_aunp_selection.py")])
